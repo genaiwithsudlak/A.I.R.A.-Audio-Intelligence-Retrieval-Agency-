@@ -1,7 +1,310 @@
+# =============================================================================
+# pyproject.toml — Marathi Call RAG
+# =============================================================================
+# Project  : marathi-call-rag
+# Purpose  : Transcribe Marathi call recordings (.awb) → extract text →
+#            generate embeddings → serve a Gradio RAG app for querying
+#            speaker mentions (e.g. "where is Sudarshan mentioned?").
+#
+# Package manager: uv  (https://docs.astral.sh/uv/)
+# WHY uv over Poetry:
+#   - 10–100× faster dependency resolution and installs (written in Rust)
+#   - PEP 621 compliant [project] table — no proprietary schema
+#   - Single tool replaces pip + pip-tools + virtualenv + Poetry
+#   - Native workspace support for future multi-package layout
+#   - uv.lock is cross-platform and fully reproducible
+#
+# Setup commands (run once):
+#   uv sync --all-groups          # installs all deps + dev deps
+#   uv run pre-commit install     # activate git hooks
+#   uv run pytest                 # run tests
+#   uv run python -m marathi_call_rag.main  # run the app
+# =============================================================================
+
+
+# =============================================================================
+# [project] — PEP 621 standard metadata
+# This is the single source of truth for package identity and dependencies.
+# uv reads this table directly; no [tool.uv.dependencies] duplication needed.
+# =============================================================================
+
 [project]
-name = "aira"
-version = "0.1.0"
-description = "Add your description here"
-readme = "README.md"
-requires-python = ">=3.12"
-dependencies = []
+name            = "marathi-call-rag"
+version         = "0.1.0"
+description     = "Transcribe Marathi call recordings and query speaker mentions via a RAG pipeline"
+readme          = "README.md"
+license         = { text = "MIT" }
+authors         = [{ name = "Sudarshan", email = "sudarshan@example.com" }]
+
+# Python version constraint:
+# WHY >=3.11: we use match-case, tomllib, fine-grained ExceptionGroup, and
+# task groups — all 3.11+ features. Upper bound <3.14 keeps us safe from
+# unreleased Python versions that could silently break ML libs.
+requires-python = ">=3.11,<3.14"
+
+# =============================================================================
+# RUNTIME DEPENDENCIES
+# WHY each package is here — see inline comments.
+# Version strategy: use >= lower bound only; uv's resolver picks the best
+# compatible set and locks it in uv.lock for full reproducibility.
+# =============================================================================
+
+dependencies = [
+
+    # ── Audio & Transcription ─────────────────────────────────────────────
+    # faster-whisper: CTranslate2-quantized Whisper inference engine.
+    # WHY not openai-whisper: faster-whisper runs the same models at ~4×
+    # speed with ~50% less RAM — critical on an 8 GB machine.
+    # Model used at runtime: medium (fits in ~3 GB RAM) or large-v3 (tight).
+    "faster-whisper>=1.1",
+
+    # ffmpeg-python: Pythonic wrapper around the FFmpeg CLI binary.
+    # WHY needed: converts .awb (AMR-WB) → .wav 16kHz mono PCM before
+    # feeding to Whisper. FFmpeg binary must be installed separately:
+    #   conda install -c conda-forge ffmpeg
+    "ffmpeg-python>=0.2",
+
+    # ── Embeddings ────────────────────────────────────────────────────────
+    # sentence-transformers: generates dense vector embeddings from text.
+    # Model used: paraphrase-multilingual-MiniLM-L12-v2 (~420 MB).
+    # WHY this model: covers 50+ languages including Marathi; small enough
+    # to run in RAM alongside the LLM.
+    "sentence-transformers>=3.3",
+
+    # torch: deep learning backend required by sentence-transformers.
+    # WHY cpu extra: we don't need CUDA for embedding generation on 8 GB RAM.
+    # Swap to torch[cuda] if a GPU is available in future.
+    "torch>=2.5",
+
+    # ── Vector Store ──────────────────────────────────────────────────────
+    # chromadb: embedded, file-backed vector database.
+    # WHY chromadb over FAISS: ChromaDB persists to disk automatically —
+    # no need to rebuild the index on every restart. No separate server
+    # process required. Perfect for single-machine dev and production.
+    "chromadb>=0.6",
+
+    # ── RAG Orchestration ─────────────────────────────────────────────────
+    # langchain: core abstractions — chains, retrievers, document loaders,
+    # text splitters. Lets us swap LLM/vector-store without rewriting logic.
+    "langchain>=0.3",
+
+    # langchain-community: third-party integrations — ChromaDB retriever,
+    # Ollama LLM wrapper, HuggingFace loaders, etc.
+    "langchain-community>=0.3",
+
+    # langchain-huggingface: HuggingFaceEmbeddings class that plugs
+    # sentence-transformers into LangChain's retrieval chain.
+    "langchain-huggingface>=0.1",
+
+    # ── LLM Backends ──────────────────────────────────────────────────────
+    # ollama: Python client for the Ollama local LLM server.
+    # WHY local first: Q4-quantized Mistral 7B / Llama 3.2 runs in ~4 GB
+    # RAM — no API cost, no network latency for production use.
+    "ollama>=0.4",
+
+    # openai: fallback backend when local model is too slow for a live demo.
+    # Activated by setting OPENAI_API_KEY in .env — zero code changes needed.
+    "openai>=1.58",
+
+    # ── Web UI ────────────────────────────────────────────────────────────
+    # gradio: builds the RAG query interface in ~20 lines of Python.
+    # WHY gradio: auto-generates shareable demo links; no frontend knowledge
+    # needed; natively supports file upload, audio, and chat interfaces.
+    "gradio>=5.9",
+
+    # ── Configuration & Validation ────────────────────────────────────────
+    # pydantic-settings: reads .env → fully typed Python config objects.
+    # WHY: zero hardcoded values; IDE autocomplete on all config fields;
+    # validation errors caught at startup, not deep in runtime code.
+    "pydantic-settings>=2.7",
+
+    # pydantic: data validation library. Used for document schemas, API
+    # request/response models, and pipeline data contracts.
+    "pydantic>=2.10",
+
+    # ── Logging ───────────────────────────────────────────────────────────
+    # loguru: structured, leveled, coloured logging with file rotation.
+    # WHY over stdlib logging: zero boilerplate — one import, one line,
+    # full async support, automatic exception stack traces.
+    "loguru>=0.7",
+
+    # ── Utilities ─────────────────────────────────────────────────────────
+    # python-dotenv: loads .env into os.environ at process startup.
+    # Belt-and-suspenders alongside pydantic-settings for CLI scripts.
+    "python-dotenv>=1.0",
+
+    # tqdm: progress bars for batch transcription (50+ recordings at once).
+    # Visual feedback is critical when a pipeline step takes 10+ minutes.
+    "tqdm>=4.67",
+
+    # rich: beautiful terminal output — used for startup banners and
+    # pipeline status tables when running ingestion from the CLI.
+    "rich>=13.9",
+
+    # tenacity: decorator-based retry logic for flaky operations.
+    # WHY: Ollama API calls and file I/O can fail transiently; retry with
+    # exponential backoff prevents cascading pipeline failures.
+    "tenacity>=9.0",
+
+    # numpy: array operations; required internally by faster-whisper and
+    # used for embedding similarity calculations in custom retrieval code.
+    "numpy>=1.26",
+]
+
+
+# =============================================================================
+# [dependency-groups] — PEP 735 standard for dev/optional dep groups.
+# WHY not [project.optional-dependencies]: optional-deps are for end-user
+# extras (e.g. pip install pkg[gpu]). Dev tools are not end-user extras.
+# WHY not [tool.uv.dev-dependencies]: PEP 735 groups are the future-proof
+# standard; uv fully supports them as of v0.4+.
+#
+# Install commands:
+#   uv sync --all-groups          # all groups (local dev)
+#   uv sync                       # runtime only (Docker prod image)
+# =============================================================================
+
+[dependency-groups]
+
+dev = [
+    # ── Code Quality ──────────────────────────────────────────────────────
+    # black: opinionated auto-formatter. Eliminates all style debates.
+    "black>=24.10",
+
+    # ruff: Rust-based linter replacing flake8 + isort + pyupgrade.
+    "ruff>=0.8",
+
+    # mypy: static type checker. Strict mode enabled in [tool.mypy].
+    "mypy>=1.13",
+
+    # pre-commit: runs black + ruff + mypy before every `git commit`.
+    "pre-commit>=4.0",
+
+    # ── Testing ───────────────────────────────────────────────────────────
+    "pytest>=8.3",
+    "pytest-cov>=6.0",
+    "pytest-asyncio>=0.24",
+    "pytest-mock>=3.14",
+
+    # ── Type Stubs ────────────────────────────────────────────────────────
+    "types-tqdm",
+    "types-requests",
+]
+
+notebook = [
+    # Separate group: never pulled into Docker prod image.
+    # Install with: uv sync --group notebook
+    "jupyter>=1.1",
+    "ipykernel>=6.29",
+    "matplotlib>=3.9",
+    "seaborn>=0.13",
+]
+
+
+# =============================================================================
+# [tool.uv] — uv-specific settings
+# =============================================================================
+
+[tool.uv]
+# package = true: this is an installable package with a src/ layout.
+# Without this uv treats the project as a script-only environment.
+package = true
+
+# index-strategy: search all indexes and pick the best match.
+# Mirrors pip's default behaviour; needed when a private PyPI is added later.
+index-strategy = "unsafe-best-match"
+
+
+# =============================================================================
+# BUILD SYSTEM
+# WHY hatchling: lightweight PEP 517 backend; zero config for src/ layout.
+# uv works with any PEP 517 backend (setuptools, flit, etc.) but hatchling
+# is the cleanest choice for new projects.
+# =============================================================================
+
+[build-system]
+requires      = ["hatchling>=1.21"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+# Tell hatchling where the importable package lives.
+packages = ["src/marathi_call_rag"]
+
+
+# =============================================================================
+# TOOL CONFIGURATIONS
+# =============================================================================
+
+# ── Black ─────────────────────────────────────────────────────────────────────
+[tool.black]
+line-length    = 88
+target-version = ["py311"]
+exclude = '''
+/(
+    \.git
+  | \.venv
+  | \.mypy_cache
+  | __pycache__
+  | dist
+  | data
+  | notebooks
+)/
+'''
+
+
+# ── Ruff ──────────────────────────────────────────────────────────────────────
+[tool.ruff]
+line-length    = 88
+target-version = "py311"
+exclude        = ["data/", "notebooks/", ".venv/", "dist/"]
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "UP", "B", "SIM", "ANN"]
+ignore = [
+    "ANN101",  # self: no annotation required
+    "ANN102",  # cls: no annotation required
+    "ANN204",  # __init__ return type not required
+    "E501",    # line length handled by Black
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["marathi_call_rag"]
+
+
+# ── Mypy ──────────────────────────────────────────────────────────────────────
+[tool.mypy]
+python_version         = "3.11"
+strict                 = true
+warn_return_any        = true
+warn_unused_configs    = true
+ignore_missing_imports = true
+exclude                = ["tests/", "notebooks/", "data/"]
+
+
+# ── Pytest ────────────────────────────────────────────────────────────────────
+[tool.pytest.ini_options]
+testpaths    = ["tests"]
+asyncio_mode = "auto"
+addopts      = [
+    "--cov=src/marathi_call_rag",
+    "--cov-report=term-missing",
+    "--cov-report=html:reports/coverage",
+    "--cov-fail-under=80",
+    "-v",
+    "--tb=short",
+]
+
+
+# ── Coverage ──────────────────────────────────────────────────────────────────
+[tool.coverage.run]
+branch = true
+source = ["src/marathi_call_rag"]
+omit   = ["tests/*", "**/__init__.py", "**/conftest.py"]
+
+[tool.coverage.report]
+exclude_lines = [
+    "pragma: no cover",
+    "if TYPE_CHECKING:",
+    "raise NotImplementedError",
+    "@(abc\\.)?abstractmethod",
+]
